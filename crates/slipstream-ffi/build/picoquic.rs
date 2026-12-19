@@ -48,7 +48,6 @@ pub(crate) fn build_picoquic(
 }
 
 /// Run scripts/build_picoquic.sh with all required env vars.
-/// Separate function so build_picoquic can invoke it twice (initial + retry).
 fn run_build_script(
     script: &Path,
     picoquic_dir: &Path,
@@ -106,11 +105,6 @@ fn run_build_script(
         };
         command.env("CFLAGS", &combined_cflags);
 
-        // NOTE: -DCMAKE_C_FLAGS is NOT passed as a CMAKE_ARGS entry.
-        // The value contains spaces, so the build script's shell word-splits
-        // CMAKE_ARGS and cmake only sees the first token. Instead, the patch
-        // to picotls's CMakeLists.txt (patch_picotls_cmake) prepends
-        // add_compile_options(-Wno-error=...) directly.
         let mut cmake_flags: Vec<String> = vec![
             "-DOPENSSL_USE_STATIC_LIBS=TRUE".to_string(),
             "-DBUILD_TESTING=OFF".to_string(),
@@ -153,20 +147,21 @@ fn run_build_script(
     Ok(command.status()?)
 }
 
-/// Comment out picotls's test executables (cli, test-*.t) in CMakeLists.txt.
+/// Patch picotls's CMakeLists.txt to:
+///  (1) downgrade Clang 16+ default errors (implicit function declaration,
+///      int conversion) to warnings via add_compile_options — so any target
+///      that hits OpenSSL 3 deprecated APIs still compiles; and
+///  (2) mark the `cli` test executable as EXCLUDE_FROM_ALL — so `make`
+///      skips building it. We don't need the test CLI, only the picotls
+///      libraries.
 ///
-/// Why: Clang 16+ treats -Wimplicit-function-declaration and -Wint-conversion
-/// as default errors. picotls's t/cli.c calls PEM_read_PrivateKey — a
-/// FILE-based OpenSSL 3 API hidden when OPENSSL_NO_STDIO is defined (which
-/// openssl-src does). We don't need any test executables for
-/// slipstream-client/server, so disabling them is the cleanest fix.
+/// Why not disable ADD_EXECUTABLE(cli ...) entirely: it breaks
+/// `TARGET_LINK_LIBRARIES(cli ...)` later in the file, causing a configure
+/// error ("Cannot specify link libraries for target 'cli' which is not built
+/// by this project").
 ///
-/// Also prepends add_compile_options(-Wno-error=...) after PROJECT() so any
-/// remaining target that hits OpenSSL 3 deprecation warnings compiles with
-/// warnings instead of failing.
-///
-/// Handles: ADD_EXECUTABLE (case-insensitive), ADD_SUBDIRECTORY(t...),
-/// INSTALL(TARGETS cli ...), ADD_TEST that references cli/test-*.
+/// Why not disable `add_subdirectory(t)` in main CMakeLists: cli is defined
+/// directly in the main CMakeLists, not via a subdirectory.
 fn patch_picotls_cmake(build_dir: &Path) {
     let picotls_cmake = build_dir
         .join("_deps")
@@ -191,68 +186,29 @@ fn patch_picotls_cmake(build_dir: &Path) {
         }
     };
 
-    if content.contains("[picoquic-ffi-patch]") {
-        eprintln!("cargo:warning=picotls CMakeLists.txt already patched — skipping");
+    if content.contains("[picoquic-ffi-patch-v2]") {
+        eprintln!("cargo:warning=picotls CMakeLists.txt already patched (v2) — skipping");
         return;
     }
 
-    let mut out = String::new();
-    let mut in_disabled_block = false;
-    let mut disabled_lines = 0u32;
+    let has_cli_target = content.to_lowercase().contains("add_executable(cli");
+
+    let mut new_content = String::new();
+    let mut options_inserted = false;
 
     for line in content.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_lowercase();
+        new_content.push_str(line);
+        new_content.push('\n');
 
-        if in_disabled_block {
-            out.push_str("# [picoquic-ffi-patch] ");
-            out.push_str(line);
-            out.push('\n');
-            disabled_lines += 1;
-            if trimmed.ends_with(')') {
-                in_disabled_block = false;
-            }
-            continue;
-        }
-
-        let is_executable_target = lower.starts_with("add_executable(");
-        let is_t_subdir = lower.starts_with("add_subdirectory(t")
-            || lower.starts_with("add_subdirectory(tests");
-        let is_cli_install = lower.starts_with("install(targets")
-            && (lower.contains("(cli ") || lower.contains(" cli ") || lower.contains("(cli)"));
-        let is_cli_test = lower.starts_with("add_test(")
-            && (lower.contains("cli") || lower.contains("test-"));
-
-        if is_executable_target || is_t_subdir || is_cli_install || is_cli_test {
-            out.push_str("# [picoquic-ffi-patch] ");
-            out.push_str(line);
-            out.push('\n');
-            disabled_lines += 1;
-            if !trimmed.ends_with(')') {
-                in_disabled_block = true;
-            }
-            continue;
-        }
-
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    // Insert add_compile_options after PROJECT() so any remaining target
-    // using deprecated OpenSSL 3 APIs compiles with warnings instead of
-    // hard errors. Must be after project() so cmake_minimum_required and
-    // project() run first.
-    let mut final_content = String::new();
-    let mut options_inserted = false;
-    for line in out.lines() {
-        final_content.push_str(line);
-        final_content.push('\n');
         if !options_inserted {
             let l = line.trim().to_lowercase();
             if l.starts_with("project(") && line.contains(')') {
-                final_content.push_str(
-                    "\n# [picoquic-ffi-patch] Downgrade Clang 16+ default errors\n\
+                new_content.push_str(
+                    "\n# [picoquic-ffi-patch-v2] Downgrade Clang 16+ default errors\n\
                      # for OpenSSL 3 deprecated APIs (PEM_read_PrivateKey etc).\n\
+                     # Clang 16+ treats -Wimplicit-function-declaration and\n\
+                     # -Wint-conversion as default errors; these options\n\
+                     # downgrade them to warnings.\n\
                      add_compile_options(-Wno-error=implicit-function-declaration)\n\
                      add_compile_options(-Wno-error=int-conversion)\n\
                      add_compile_options(-Wno-error=deprecated-declarations)\n\
@@ -266,10 +222,24 @@ fn patch_picotls_cmake(build_dir: &Path) {
         }
     }
 
-    match std::fs::write(&picotls_cmake, &final_content) {
+    if has_cli_target {
+        new_content.push_str(
+            "\n# [picoquic-ffi-patch-v2] Exclude the cli test executable from\n\
+             # the default build. t/cli.c uses PEM_read_PrivateKey, a FILE-based\n\
+             # OpenSSL 3 API that's hidden when OPENSSL_NO_DEPRECATED_3_0 is\n\
+             # set. We only need the picotls libraries, not the test CLI.\n\
+             # Keep the target defined so TARGET_LINK_LIBRARIES(cli ...) at\n\
+             # line ~163 succeeds during configure.\n\
+             if(TARGET cli)\n\
+                 set_target_properties(cli PROPERTIES EXCLUDE_FROM_ALL TRUE)\n\
+             endif()\n",
+        );
+    }
+
+    match std::fs::write(&picotls_cmake, &new_content) {
         Ok(_) => eprintln!(
-            "cargo:warning=Patched picotls CMakeLists.txt ({} lines disabled, options inserted={})",
-            disabled_lines, options_inserted
+            "cargo:warning=Patched picotls CMakeLists.txt v2 (options_inserted={}, cli_excluded={})",
+            options_inserted, has_cli_target
         ),
         Err(e) => eprintln!(
             "cargo:warning=failed to write picotls CMakeLists.txt: {}",
