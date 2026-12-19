@@ -1,0 +1,35 @@
+      - name: Download picoquic source (no git needed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Downloading EndPositive/slipstream-picoquic..."
+          # 下载 main 分支的 zip 归档
+          curl -L -o /tmp/picoquic.zip https://github.com/EndPositive/slipstream-picoquic/archive/refs/heads/main.zip
+          
+          # 解压到临时目录，然后移动到目标位置
+          rm -rf /tmp/picoquic-extract
+          mkdir -p /tmp/picoquic-extract
+          unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
+          
+          # GitHub 归档解压后通常带有一个 top-level 目录，将其内容移入 vendor/picoquic
+          rm -rf vendor/picoquic
+          mkdir -p vendor/picoquic
+          # 查找解压出来的顶层目录并移动内容
+          extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
+          if [[ -n "$extracted_dir" && -d "$extracted_dir" ]]; then
+            mv "$extracted_dir"/* vendor/picoquic/
+          else
+            echo "::error::Failed to locate extracted picoquic directory"
+            exit 1
+          fi
+          
+          # 清理临时文件
+          rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
+          
+          # 验证关键头文件是否存在
+          test -f vendor/picoquic/picoquic/picoquic_internal.h || {
+            echo "::error::picoquic_internal.h not found after extraction"
+            find vendor/picoquic -maxdepth 3 -type d | head -20
+            exit 1
+          }
+          echo "picoquic source downloaded and verified."
