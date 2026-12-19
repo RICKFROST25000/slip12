@@ -1,28 +1,5 @@
 name: Android libs
 
-# Cross-compiles slipstream-client and slipstream-server for Android and
-# packages them as jniLibs/<abi>/lib*.so, ready to drop into an Android
-# Studio project's app/src/main/jniLibs/ directory.
-#
-# Files are named lib*.so so the Android installer auto-extracts them to
-# applicationInfo.nativeLibraryDir and marks them executable. They are
-# still plain ELF executables, not real shared libraries — the app runs
-# them via ProcessBuilder from nativeLibraryDir, not via dlopen().
-#
-# Fixes applied in this workflow:
-#  1. actions/checkout@v6.0.3 — v4/v6-init fail on SHA-256 repos with
-#     "fatal: mismatched algorithms: client sha1; server sha256"
-#  2. picoquic cloned directly from GitHub at the pinned commit, because
-#     the fork lost .gitmodules (submodule registration was not carried
-#     over when the repo was created by upload/import)
-#  3. chmod +x scripts/*.sh — the fork also lost file modes, so
-#     slipstream-ffi/build/picoquic.rs's Command::new(script) hit
-#     EACCES (errno 13) → "Permission denied"
-#  4. RANLIB_<target> / AR_<target> env vars + legacy symlinks for
-#     arm-linux-androideabi-ranlib / aarch64-linux-android-ranlib —
-#     NDK r23+ removed the GNU toolchain, OpenSSL's Configure derives
-#     RANLIB from the cross-compile prefix and fails with "not found"
-
 on:
   workflow_dispatch:
     inputs:
@@ -45,9 +22,8 @@ permissions:
 
 env:
   NDK_VERSION: r27c
-  # The commit Mygod/slipstream-rust pins vendor/picoquic to.
-  # Bump deliberately when you move to a new upstream base commit.
-  PICOQUIC_SHA: d4a865c54929cfeb2a61902a0340b8758ad5492e
+  PICOQUIC_REPO: EndPositive/slipstream-picoquic
+  PICOQUIC_REF: main
 
 jobs:
   build-android-libs:
@@ -66,77 +42,82 @@ jobs:
             ndk_clang_triple: armv7a-linux-androideabi
     steps:
       # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
-      # v4 runs `git init` as SHA-1 then `git fetch`, which fails on this
-      # SHA-256 repository with:
+      # v4 / v6-init run `git init` as SHA-1 then `git fetch`, which fails
+      # on this SHA-256 repository with:
       #   fatal: mismatched algorithms: client sha1; server sha256
       - name: Check out repository
         uses: actions/checkout@v6.0.3
         with:
           fetch-depth: 0
 
-      # The fork lost .gitmodules (submodule registration was not carried
-      # over when the repo was created by upload/import). Clone picoquic
-      # directly at the pinned commit instead of relying on submodule
-      # init. If .gitmodules exists later (after you restore the
-      # submodule in the repo), the submodule path is used.
-      - name: Ensure picoquic is present at pinned commit
+      # No Git on the developer's machine and no .gitmodules in the fork.
+      # Download the picoquic source archive directly from GitHub and unpack
+      # it into vendor/picoquic/. This produces the exact same tree a
+      # submodule checkout would have produced, so the Rust build script
+      # (crates/slipstream-ffi/build/picoquic.rs) finds
+      # vendor/picoquic/picoquic/picoquic_internal.h without any change.
+      - name: Download picoquic source (no git needed)
         shell: bash
         run: |
           set -euo pipefail
-          PICOQUIC_DIR="vendor/picoquic"
+          echo "Downloading ${PICOQUIC_REPO} @ ${PICOQUIC_REF} ..."
+          curl -fL -o /tmp/picoquic.zip \
+            "https://github.com/${PICOQUIC_REPO}/archive/refs/heads/${PICOQUIC_REF}.zip"
 
-          # Skip clone only if the header is already present from a
-          # submodule-aware checkout.
-          if [[ -f "${PICOQUIC_DIR}/picoquic/picoquic_internal.h" ]]; then
-            echo "picoquic already present via submodule checkout — skipping clone"
-          elif [ -f ".gitmodules" ] && grep -q 'vendor/picoquic' .gitmodules; then
-            echo "── .gitmodules present — using git submodule update ──"
-            git submodule sync --recursive
-            git submodule update --init --recursive --force
+          rm -rf /tmp/picoquic-extract
+          mkdir -p /tmp/picoquic-extract
+          unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
+
+          # GitHub archives have a single top-level directory
+          # (e.g. slipstream-picoquic-main/). Move its contents into
+          # vendor/picoquic/ so the layout matches a submodule.
+          rm -rf vendor/picoquic
+          mkdir -p vendor/picoquic
+          extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
+          if [[ -n "${extracted_dir}" && -d "${extracted_dir}" ]]; then
+            mv "${extracted_dir}"/* vendor/picoquic/
+            # Hidden files (if any) — move separately
+            shopt -s dotglob
+            mv "${extracted_dir}"/.* vendor/picoquic/ 2>/dev/null || true
+            shopt -u dotglob
           else
-            echo "── .gitmodules missing — cloning picoquic directly ──"
-            rm -rf "${PICOQUIC_DIR}"
-            git clone https://github.com/Mygod/slipstream-picoquic.git "${PICOQUIC_DIR}"
-            git -C "${PICOQUIC_DIR}" checkout --detach "${PICOQUIC_SHA}"
+            echo "::error::Failed to locate extracted picoquic directory"
+            ls -la /tmp/picoquic-extract || true
+            exit 1
           fi
 
+          rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
+
           echo "── vendor/picoquic contents ──"
-          ls -la "${PICOQUIC_DIR}" | head -20
-          test -f "${PICOQUIC_DIR}/picoquic/picoquic_internal.h" || {
-            echo "::error::vendor/picoquic/picoquic/picoquic_internal.h still missing"
-            ls -la "${PICOQUIC_DIR}" || true
-            ls -la "${PICOQUIC_DIR}/picoquic" 2>/dev/null | head -20 || true
+          ls -la vendor/picoquic | head -20
+          test -f vendor/picoquic/picoquic/picoquic_internal.h || {
+            echo "::error::picoquic_internal.h not found after extraction"
+            find vendor/picoquic -maxdepth 3 -type d | head -20
             exit 1
           }
-          echo "picoquic HEAD: $(git -C "${PICOQUIC_DIR}" rev-parse HEAD)"
+          echo "picoquic source downloaded and verified."
 
-      # The fork also lost file modes. slipstream-ffi/build/picoquic.rs
-      # executes scripts/build_picoquic.sh via Command::new(script) — if
-      # the exec bit is missing, execve() returns EACCES (errno 13) and
-      # cargo surfaces it as:
-      #   Error: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
-      # Restore the exec bit on every shell script before the Rust build.
-      - name: Fix executable bits on build scripts
+      # Belt-and-braces: restore exec bit on scripts. The fork was created
+      # by upload/import so file modes were not preserved; slipstream-ffi's
+      # build script runs scripts/build_picoquic.sh via Command::new() and
+      # would otherwise hit EACCES (errno 13 → "Permission denied").
+      - name: Ensure build scripts are executable
         shell: bash
         run: |
           set -euo pipefail
-          echo "── script modes before ──"
-          ls -la scripts/*.sh || true
           chmod +x scripts/*.sh 2>/dev/null || true
-          find . -name '*.sh' -not -path './target/*' -not -path './.git/*' \
-                 -not -path './vendor/picoquic/*' -exec chmod +x {} +
-          echo "── script modes after ──"
-          ls -la scripts/build_picoquic.sh
           test -x scripts/build_picoquic.sh || {
-            echo "::error::scripts/build_picoquic.sh is not executable"
+            echo "::error::scripts/build_picoquic.sh not executable"
+            ls -la scripts/ || true
             exit 1
           }
+          echo "scripts/build_picoquic.sh is executable"
 
       - name: Install host build dependencies
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils cmake ninja-build pkg-config python3 git
+          sudo apt-get install -y binutils cmake ninja-build pkg-config python3 git curl unzip
 
       - name: Set up Android NDK
         id: setup-ndk
@@ -176,15 +157,12 @@ jobs:
           rust_target="${{ matrix.rust_target }}"
           rust_target_u="$(echo "${rust_target}" | tr '-' '_')"
 
-          # Consumed directly by scripts/build_picoquic.sh (via build.rs),
-          # which already auto-detects Android targets from TARGET and reads
-          # exactly these three variables -- see crates/slipstream-ffi/build/picoquic.rs
-          # and scripts/build_picoquic.sh.
+          # Consumed directly by scripts/build_picoquic.sh
           echo "ANDROID_NDK_HOME=${ndk_root}" >> "$GITHUB_ENV"
           echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
           echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
 
-          # Target-specific env vars for the cc crate and openssl-src.
+          # Target-specific env vars for the cc crate and openssl-src
           echo "CC_${rust_target}=${clang}"        >> "$GITHUB_ENV"
           echo "CXX_${rust_target}=${clangxx}"      >> "$GITHUB_ENV"
           echo "AR_${rust_target}=${ar}"            >> "$GITHUB_ENV"
@@ -196,28 +174,25 @@ jobs:
           echo "RANLIB_${rust_target_u}=${ranlib}"  >> "$GITHUB_ENV"
 
           # Global fallbacks — OpenSSL's Configure derives RANLIB from the
-          # cross-compile prefix (arm-linux-androideabi-ranlib or
-          # aarch64-linux-android-ranlib). NDK r23+ removed those.
+          # cross-compile prefix (aarch64-linux-android-ranlib or
+          # arm-linux-androideabi-ranlib). NDK r23+ removed those binaries.
           # Setting AR/RANLIB globally overrides the derivation and fixes:
           #   /bin/sh: 1: aarch64-linux-android-ranlib: not found
           echo "AR=${ar}"         >> "$GITHUB_ENV"
           echo "RANLIB=${ranlib}" >> "$GITHUB_ENV"
 
-          # NDK toolchain on PATH so anything looking up llvm-ranlib finds it.
+          # NDK toolchain on PATH so bare `llvm-ranlib` lookups resolve
           echo "${toolchain_bin}" >> "$GITHUB_PATH"
 
-          # The patched slipstream-ffi build helper reads these exact names
-          # for its hand-written Android C compilation and static archive step.
-          # Without them it can fall back to the host compiler/ar.
+          # Read by slipstream-ffi's patched build helper
           echo "RUST_ANDROID_GRADLE_CC=${clang}" >> "$GITHUB_ENV"
           echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
 
-          # Consumed by Cargo itself for the final link of the Rust binary.
+          # Cargo linker for the final Rust link step
           target_screaming="$(echo "${rust_target}" | tr '[:lower:]-' '[:upper:]_')"
           echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
 
-          # Belt-and-braces symlinks for the legacy GNU-style names that
-          # OpenSSL's Configure still asks for on non-GCC Android paths.
+          # Legacy GNU-style symlinks for OpenSSL's Configure
           ln -sf "${ranlib}" "${toolchain_bin}/arm-linux-androideabi-ranlib"
           ln -sf "${ranlib}" "${toolchain_bin}/aarch64-linux-android-ranlib"
           ln -sf "${ar}"     "${toolchain_bin}/arm-linux-androideabi-ar"
@@ -241,11 +216,13 @@ jobs:
             --target ${{ matrix.rust_target }} \
             --features slipstream-ffi/openssl-vendored
 
+      # Print CMake error logs on failure so any remaining problem inside
+      # scripts/build_picoquic.sh is visible in the Actions log.
       - name: Dump picoquic build logs (on failure)
         if: failure()
         shell: bash
         run: |
-          echo "── picoquic build directory ──"
+          echo "── .picoquic-build contents ──"
           find .picoquic-build -maxdepth 3 -type f \( -name '*.log' -o -name 'CMakeError.log' \) 2>/dev/null | head -20
           for f in $(find .picoquic-build -name 'CMakeError.log' -o -name 'CMakeOutput.log' 2>/dev/null | head -5); do
             echo "── $f ──"
@@ -259,10 +236,6 @@ jobs:
           out_dir="jniLibs/${{ matrix.abi }}"
           mkdir -p "${out_dir}"
           bin_dir="target/${{ matrix.rust_target }}/release"
-          # Renamed to lib*.so so the Android installer auto-extracts these
-          # from the APK to applicationInfo.nativeLibraryDir and marks them
-          # executable. They are still plain ELF executables, not real
-          # shared libraries -- your app should `exec` them, not dlopen them.
           cp "${bin_dir}/slipstream-client" "${out_dir}/libslipstream-client.so"
           cp "${bin_dir}/slipstream-server" "${out_dir}/libslipstream-server.so"
           chmod 755 "${out_dir}"/*.so
@@ -274,29 +247,17 @@ jobs:
           case "${{ matrix.abi }}" in
             arm64-v8a) expected_machine="AArch64" ;;
             armeabi-v7a) expected_machine="ARM" ;;
-            *)
-              echo "Unexpected Android ABI: ${{ matrix.abi }}" >&2
-              exit 1
-              ;;
+            *) echo "Unexpected Android ABI: ${{ matrix.abi }}"; exit 1 ;;
           esac
-
           for binary in \
             "jniLibs/${{ matrix.abi }}/libslipstream-client.so" \
             "jniLibs/${{ matrix.abi }}/libslipstream-server.so"; do
-            if [[ ! -x "${binary}" ]]; then
-              echo "Missing or non-executable binary: ${binary}" >&2
-              exit 1
-            fi
-
-            header="$(readelf -h "${binary}")" || {
-              echo "Not a readable ELF executable: ${binary}" >&2
+            [[ -x "${binary}" ]] || { echo "Missing or non-executable: ${binary}"; exit 1; }
+            machine="$(readelf -h "${binary}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
+            [[ "${machine}" == "${expected_machine}" ]] || {
+              echo "Wrong ELF arch for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'"
               exit 1
             }
-            machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
-            if [[ "${machine}" != "${expected_machine}" ]]; then
-              echo "Wrong ELF architecture for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'." >&2
-              exit 1
-            fi
             echo "Verified ${binary}: ${machine}"
           done
 
