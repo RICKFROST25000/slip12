@@ -22,8 +22,12 @@ permissions:
 
 env:
   NDK_VERSION: r27c
+  # EndPositive/slipstream-picoquic's default branch is "master" (NOT "main").
+  # Using "main" causes: curl: (22) The requested URL returned error: 404
+  # For reproducibility, you can pin to a full 40-char commit SHA here and
+  # change the curl line below to use the archive/<SHA>.zip URL.
   PICOQUIC_REPO: EndPositive/slipstream-picoquic
-  PICOQUIC_REF: main
+  PICOQUIC_REF: master
 
 jobs:
   build-android-libs:
@@ -69,7 +73,7 @@ jobs:
           unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
 
           # GitHub archives have a single top-level directory
-          # (e.g. slipstream-picoquic-main/). Move its contents into
+          # (e.g. slipstream-picoquic-master/). Move its contents into
           # vendor/picoquic/ so the layout matches a submodule.
           rm -rf vendor/picoquic
           mkdir -p vendor/picoquic
