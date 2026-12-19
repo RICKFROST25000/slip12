@@ -2,28 +2,26 @@ name: Android libs
 
 # Cross-compiles slipstream-client and slipstream-server for Android and
 # packages them as jniLibs/<abi>/lib*.so, ready to drop into an Android
-# Studio project's app/src/main/jniLibs/ directory. Android's APK installer
-# auto-extracts files matching lib*.so under jniLibs/<abi>/ to the app's
-# native library directory and marks them executable, which is the standard
-# trick for shipping an arbitrary native CLI binary inside an APK (rename it
-# to libslipstream-client.so; it's still a plain ELF executable, not an
-# actual shared library, and your app runs it via `exec` from
-# applicationInfo.nativeLibraryDir rather than dlopen-ing it).
+# Studio project's app/src/main/jniLibs/ directory.
 #
-# This workflow is additive: it does not touch ci.yml or release.yml, and it
-# reuses only the Android cross-compile support that scripts/build_picoquic.sh
-# already has built in (ANDROID_NDK_HOME / ANDROID_ABI / ANDROID_PLATFORM
-# detection via the TARGET env var containing "android") — no changes to the
-# existing build scripts were needed.
+# Files are named lib*.so so the Android installer auto-extracts them to
+# applicationInfo.nativeLibraryDir and marks them executable. They are
+# still plain ELF executables, not real shared libraries — the app runs
+# them via ProcessBuilder from nativeLibraryDir, not via dlopen().
 #
-# UNVERIFIED: this has not actually been run. The existing CI/release jobs
-# build picoquic against system OpenSSL (apt's libssl-dev on Linux), which
-# has no Android equivalent, so this workflow instead enables the
-# `openssl-vendored` Cargo feature (openssl-sys cross-compiling OpenSSL from
-# source via the NDK toolchain) — a code path that exists in Cargo.toml but,
-# as far as this repo's own CI shows, isn't exercised by any existing job.
-# Treat the first run of this workflow as the real test of that path, not
-# this comment.
+# Fixes applied in this workflow:
+#  1. actions/checkout@v6.0.3 — v4/v6-init fail on SHA-256 repos with
+#     "fatal: mismatched algorithms: client sha1; server sha256"
+#  2. picoquic cloned directly from GitHub at the pinned commit, because
+#     the fork lost .gitmodules (submodule registration was not carried
+#     over when the repo was created by upload/import)
+#  3. chmod +x scripts/*.sh — the fork also lost file modes, so
+#     slipstream-ffi/build/picoquic.rs's Command::new(script) hit
+#     EACCES (errno 13) → "Permission denied"
+#  4. RANLIB_<target> / AR_<target> env vars + legacy symlinks for
+#     arm-linux-androideabi-ranlib / aarch64-linux-android-ranlib —
+#     NDK r23+ removed the GNU toolchain, OpenSSL's Configure derives
+#     RANLIB from the cross-compile prefix and fails with "not found"
 
 on:
   workflow_dispatch:
@@ -37,8 +35,9 @@ on:
     branches: [main]
     paths:
       - "crates/**"
-      - "vendor/picoquic"
-      - "scripts/build_picoquic.sh"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/android.yml"
 
 permissions:
@@ -46,6 +45,9 @@ permissions:
 
 env:
   NDK_VERSION: r27c
+  # The commit Mygod/slipstream-rust pins vendor/picoquic to.
+  # Bump deliberately when you move to a new upstream base commit.
+  PICOQUIC_SHA: d4a865c54929cfeb2a61902a0340b8758ad5492e
 
 jobs:
   build-android-libs:
@@ -56,40 +58,85 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # arm64-v8a covers essentially all real Android phones/tablets from
-          # the last several years, including yours.
           - abi: arm64-v8a
             rust_target: aarch64-linux-android
             ndk_clang_triple: aarch64-linux-android
-          # armeabi-v7a is for older 32-bit ARM devices. x86_64 (emulator)
-          # was left out to keep this focused; re-add it later if you ever
-          # need to test in the Android Studio emulator.
           - abi: armeabi-v7a
             rust_target: armv7-linux-androideabi
-            # NDK's clang wrapper for this one is "armv7a", not "armv7" (an
-            # NDK naming quirk, independent of the Rust target triple).
             ndk_clang_triple: armv7a-linux-androideabi
     steps:
+      # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
+      # v4 runs `git init` as SHA-1 then `git fetch`, which fails on this
+      # SHA-256 repository with:
+      #   fatal: mismatched algorithms: client sha1; server sha256
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.0.3
         with:
-          submodules: recursive
+          fetch-depth: 0
 
-      - name: Verify Picoquic submodule
+      # The fork lost .gitmodules (submodule registration was not carried
+      # over when the repo was created by upload/import). Clone picoquic
+      # directly at the pinned commit instead of relying on submodule
+      # init. If .gitmodules exists later (after you restore the
+      # submodule in the repo), the submodule path is used.
+      - name: Ensure picoquic is present at pinned commit
         shell: bash
         run: |
-          if [[ ! -f vendor/picoquic/picoquic/picoquic_internal.h ]]; then
-            echo "Picoquic submodule is missing or not initialized." >&2
-            echo "Ensure vendor/picoquic is committed as a Git submodule and checkout uses submodules: recursive." >&2
-            git submodule status --recursive || true
-            exit 1
+          set -euo pipefail
+          PICOQUIC_DIR="vendor/picoquic"
+
+          # Skip clone only if the header is already present from a
+          # submodule-aware checkout.
+          if [[ -f "${PICOQUIC_DIR}/picoquic/picoquic_internal.h" ]]; then
+            echo "picoquic already present via submodule checkout — skipping clone"
+          elif [ -f ".gitmodules" ] && grep -q 'vendor/picoquic' .gitmodules; then
+            echo "── .gitmodules present — using git submodule update ──"
+            git submodule sync --recursive
+            git submodule update --init --recursive --force
+          else
+            echo "── .gitmodules missing — cloning picoquic directly ──"
+            rm -rf "${PICOQUIC_DIR}"
+            git clone https://github.com/Mygod/slipstream-picoquic.git "${PICOQUIC_DIR}"
+            git -C "${PICOQUIC_DIR}" checkout --detach "${PICOQUIC_SHA}"
           fi
+
+          echo "── vendor/picoquic contents ──"
+          ls -la "${PICOQUIC_DIR}" | head -20
+          test -f "${PICOQUIC_DIR}/picoquic/picoquic_internal.h" || {
+            echo "::error::vendor/picoquic/picoquic/picoquic_internal.h still missing"
+            ls -la "${PICOQUIC_DIR}" || true
+            ls -la "${PICOQUIC_DIR}/picoquic" 2>/dev/null | head -20 || true
+            exit 1
+          }
+          echo "picoquic HEAD: $(git -C "${PICOQUIC_DIR}" rev-parse HEAD)"
+
+      # The fork also lost file modes. slipstream-ffi/build/picoquic.rs
+      # executes scripts/build_picoquic.sh via Command::new(script) — if
+      # the exec bit is missing, execve() returns EACCES (errno 13) and
+      # cargo surfaces it as:
+      #   Error: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+      # Restore the exec bit on every shell script before the Rust build.
+      - name: Fix executable bits on build scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "── script modes before ──"
+          ls -la scripts/*.sh || true
+          chmod +x scripts/*.sh 2>/dev/null || true
+          find . -name '*.sh' -not -path './target/*' -not -path './.git/*' \
+                 -not -path './vendor/picoquic/*' -exec chmod +x {} +
+          echo "── script modes after ──"
+          ls -la scripts/build_picoquic.sh
+          test -x scripts/build_picoquic.sh || {
+            echo "::error::scripts/build_picoquic.sh is not executable"
+            exit 1
+          }
 
       - name: Install host build dependencies
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils cmake pkg-config python3
+          sudo apt-get install -y binutils cmake ninja-build pkg-config python3 git
 
       - name: Set up Android NDK
         id: setup-ndk
@@ -113,12 +160,21 @@ jobs:
           clang="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang"
           clangxx="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang++"
           ar="${toolchain_bin}/llvm-ar"
+          ranlib="${toolchain_bin}/llvm-ranlib"
 
           if [[ ! -x "${clang}" ]]; then
             echo "Expected NDK clang not found at ${clang}" >&2
             ls "${toolchain_bin}" >&2 || true
             exit 1
           fi
+          if [[ ! -x "${ranlib}" ]]; then
+            echo "Expected NDK llvm-ranlib not found at ${ranlib}" >&2
+            ls "${toolchain_bin}" >&2 || true
+            exit 1
+          fi
+
+          rust_target="${{ matrix.rust_target }}"
+          rust_target_u="$(echo "${rust_target}" | tr '-' '_')"
 
           # Consumed directly by scripts/build_picoquic.sh (via build.rs),
           # which already auto-detects Android targets from TARGET and reads
@@ -128,14 +184,27 @@ jobs:
           echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
           echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
 
-          # Consumed by the `cc`/`cmake` crates (anything else in the build
-          # that shells out to a C/C++ compiler) and by openssl-sys's
-          # vendored build (openssl-src), which cross-compiles using
-          # whatever CC it finds for the target.
-          rust_target_env="$(echo "${{ matrix.rust_target }}" | tr '-' '_')"
-          echo "CC_${rust_target_env}=${clang}" >> "$GITHUB_ENV"
-          echo "CXX_${rust_target_env}=${clangxx}" >> "$GITHUB_ENV"
-          echo "AR_${rust_target_env}=${ar}" >> "$GITHUB_ENV"
+          # Target-specific env vars for the cc crate and openssl-src.
+          echo "CC_${rust_target}=${clang}"        >> "$GITHUB_ENV"
+          echo "CXX_${rust_target}=${clangxx}"      >> "$GITHUB_ENV"
+          echo "AR_${rust_target}=${ar}"            >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target}=${ranlib}"    >> "$GITHUB_ENV"
+
+          echo "CC_${rust_target_u}=${clang}"       >> "$GITHUB_ENV"
+          echo "CXX_${rust_target_u}=${clangxx}"    >> "$GITHUB_ENV"
+          echo "AR_${rust_target_u}=${ar}"          >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target_u}=${ranlib}"  >> "$GITHUB_ENV"
+
+          # Global fallbacks — OpenSSL's Configure derives RANLIB from the
+          # cross-compile prefix (arm-linux-androideabi-ranlib or
+          # aarch64-linux-android-ranlib). NDK r23+ removed those.
+          # Setting AR/RANLIB globally overrides the derivation and fixes:
+          #   /bin/sh: 1: aarch64-linux-android-ranlib: not found
+          echo "AR=${ar}"         >> "$GITHUB_ENV"
+          echo "RANLIB=${ranlib}" >> "$GITHUB_ENV"
+
+          # NDK toolchain on PATH so anything looking up llvm-ranlib finds it.
+          echo "${toolchain_bin}" >> "$GITHUB_PATH"
 
           # The patched slipstream-ffi build helper reads these exact names
           # for its hand-written Android C compilation and static archive step.
@@ -144,11 +213,20 @@ jobs:
           echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
 
           # Consumed by Cargo itself for the final link of the Rust binary.
-          target_screaming="$(echo "${{ matrix.rust_target }}" | tr '[:lower:]-' '[:upper:]_')"
+          target_screaming="$(echo "${rust_target}" | tr '[:lower:]-' '[:upper:]_')"
           echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
+
+          # Belt-and-braces symlinks for the legacy GNU-style names that
+          # OpenSSL's Configure still asks for on non-GCC Android paths.
+          ln -sf "${ranlib}" "${toolchain_bin}/arm-linux-androideabi-ranlib"
+          ln -sf "${ranlib}" "${toolchain_bin}/aarch64-linux-android-ranlib"
+          ln -sf "${ar}"     "${toolchain_bin}/arm-linux-androideabi-ar"
+          ln -sf "${ar}"     "${toolchain_bin}/aarch64-linux-android-ar"
 
       - name: Build slipstream-client (Android)
         shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           cargo build -p slipstream-client --release \
             --target ${{ matrix.rust_target }} \
@@ -156,10 +234,23 @@ jobs:
 
       - name: Build slipstream-server (Android)
         shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
         run: |
           cargo build -p slipstream-server --release \
             --target ${{ matrix.rust_target }} \
             --features slipstream-ffi/openssl-vendored
+
+      - name: Dump picoquic build logs (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          echo "── picoquic build directory ──"
+          find .picoquic-build -maxdepth 3 -type f \( -name '*.log' -o -name 'CMakeError.log' \) 2>/dev/null | head -20
+          for f in $(find .picoquic-build -name 'CMakeError.log' -o -name 'CMakeOutput.log' 2>/dev/null | head -5); do
+            echo "── $f ──"
+            tail -200 "$f"
+          done
 
       - name: Package as jniLibs
         shell: bash
@@ -210,7 +301,7 @@ jobs:
           done
 
       - name: Upload jniLibs artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: jniLibs-${{ matrix.abi }}
           path: jniLibs/${{ matrix.abi }}
@@ -223,7 +314,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Download all ABI artifacts
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v4
         with:
           pattern: jniLibs-*
           path: jniLibs-download
@@ -241,7 +332,7 @@ jobs:
           find jniLibs -type f | sort
 
       - name: Upload combined jniLibs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: slipstream-jniLibs
           path: jniLibs
