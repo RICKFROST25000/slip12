@@ -22,12 +22,16 @@ permissions:
 
 env:
   NDK_VERSION: r27c
-  # EndPositive/slipstream-picoquic's default branch is "master" (NOT "main").
-  # Using "main" causes: curl: (22) The requested URL returned error: 404
-  # For reproducibility, you can pin to a full 40-char commit SHA here and
-  # change the curl line below to use the archive/<SHA>.zip URL.
   PICOQUIC_REPO: EndPositive/slipstream-picoquic
   PICOQUIC_REF: master
+
+  # openssl-vendored builds STATIC libraries only (libcrypto.a, libssl.a).
+  # CMake's find_package(OpenSSL) defaults to searching for shared .so files.
+  # Without this, the OpenSSL headers are found (version 3.6.2 reported) but
+  # the library lookup fails with:
+  #   Could NOT find OpenSSL ... (missing: OPENSSL_CRYPTO_LIBRARY)
+  # Setting OPENSSL_USE_STATIC_LIBS=TRUE makes FindOpenSSL search for .a.
+  OPENSSL_USE_STATIC_LIBS: "TRUE"
 
 jobs:
   build-android-libs:
@@ -46,20 +50,11 @@ jobs:
             ndk_clang_triple: armv7a-linux-androideabi
     steps:
       # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
-      # v4 / v6-init run `git init` as SHA-1 then `git fetch`, which fails
-      # on this SHA-256 repository with:
-      #   fatal: mismatched algorithms: client sha1; server sha256
       - name: Check out repository
         uses: actions/checkout@v6.0.3
         with:
           fetch-depth: 0
 
-      # No Git on the developer's machine and no .gitmodules in the fork.
-      # Download the picoquic source archive directly from GitHub and unpack
-      # it into vendor/picoquic/. This produces the exact same tree a
-      # submodule checkout would have produced, so the Rust build script
-      # (crates/slipstream-ffi/build/picoquic.rs) finds
-      # vendor/picoquic/picoquic/picoquic_internal.h without any change.
       - name: Download picoquic source (no git needed)
         shell: bash
         run: |
@@ -72,15 +67,11 @@ jobs:
           mkdir -p /tmp/picoquic-extract
           unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
 
-          # GitHub archives have a single top-level directory
-          # (e.g. slipstream-picoquic-master/). Move its contents into
-          # vendor/picoquic/ so the layout matches a submodule.
           rm -rf vendor/picoquic
           mkdir -p vendor/picoquic
           extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
           if [[ -n "${extracted_dir}" && -d "${extracted_dir}" ]]; then
             mv "${extracted_dir}"/* vendor/picoquic/
-            # Hidden files (if any) — move separately
             shopt -s dotglob
             mv "${extracted_dir}"/.* vendor/picoquic/ 2>/dev/null || true
             shopt -u dotglob
@@ -101,10 +92,6 @@ jobs:
           }
           echo "picoquic source downloaded and verified."
 
-      # Belt-and-braces: restore exec bit on scripts. The fork was created
-      # by upload/import so file modes were not preserved; slipstream-ffi's
-      # build script runs scripts/build_picoquic.sh via Command::new() and
-      # would otherwise hit EACCES (errno 13 → "Permission denied").
       - name: Ensure build scripts are executable
         shell: bash
         run: |
@@ -161,12 +148,10 @@ jobs:
           rust_target="${{ matrix.rust_target }}"
           rust_target_u="$(echo "${rust_target}" | tr '-' '_')"
 
-          # Consumed directly by scripts/build_picoquic.sh
           echo "ANDROID_NDK_HOME=${ndk_root}" >> "$GITHUB_ENV"
           echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
           echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
 
-          # Target-specific env vars for the cc crate and openssl-src
           echo "CC_${rust_target}=${clang}"        >> "$GITHUB_ENV"
           echo "CXX_${rust_target}=${clangxx}"      >> "$GITHUB_ENV"
           echo "AR_${rust_target}=${ar}"            >> "$GITHUB_ENV"
@@ -177,26 +162,17 @@ jobs:
           echo "AR_${rust_target_u}=${ar}"          >> "$GITHUB_ENV"
           echo "RANLIB_${rust_target_u}=${ranlib}"  >> "$GITHUB_ENV"
 
-          # Global fallbacks — OpenSSL's Configure derives RANLIB from the
-          # cross-compile prefix (aarch64-linux-android-ranlib or
-          # arm-linux-androideabi-ranlib). NDK r23+ removed those binaries.
-          # Setting AR/RANLIB globally overrides the derivation and fixes:
-          #   /bin/sh: 1: aarch64-linux-android-ranlib: not found
           echo "AR=${ar}"         >> "$GITHUB_ENV"
           echo "RANLIB=${ranlib}" >> "$GITHUB_ENV"
 
-          # NDK toolchain on PATH so bare `llvm-ranlib` lookups resolve
           echo "${toolchain_bin}" >> "$GITHUB_PATH"
 
-          # Read by slipstream-ffi's patched build helper
           echo "RUST_ANDROID_GRADLE_CC=${clang}" >> "$GITHUB_ENV"
           echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
 
-          # Cargo linker for the final Rust link step
           target_screaming="$(echo "${rust_target}" | tr '[:lower:]-' '[:upper:]_')"
           echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
 
-          # Legacy GNU-style symlinks for OpenSSL's Configure
           ln -sf "${ranlib}" "${toolchain_bin}/arm-linux-androideabi-ranlib"
           ln -sf "${ranlib}" "${toolchain_bin}/aarch64-linux-android-ranlib"
           ln -sf "${ar}"     "${toolchain_bin}/arm-linux-androideabi-ar"
@@ -220,8 +196,6 @@ jobs:
             --target ${{ matrix.rust_target }} \
             --features slipstream-ffi/openssl-vendored
 
-      # Print CMake error logs on failure so any remaining problem inside
-      # scripts/build_picoquic.sh is visible in the Actions log.
       - name: Dump picoquic build logs (on failure)
         if: failure()
         shell: bash
