@@ -33,6 +33,7 @@ pub(crate) fn build_picoquic(
         .env("PICOQUIC_DIR", picoquic_dir)
         .env("PICOQUIC_BUILD_DIR", build_dir)
         .env("PICOQUIC_TARGET", target);
+
     if target.contains("android") {
         if let Ok(value) = env::var("ANDROID_NDK_HOME") {
             command.env("ANDROID_NDK_HOME", value);
@@ -44,9 +45,85 @@ pub(crate) fn build_picoquic(
             command.env("ANDROID_PLATFORM", value);
         }
     }
+
+    // ────────────────────────────────────────────────────────────────────
+    // OpenSSL handling
+    //
+    // `openssl-vendored` builds static libraries only (libcrypto.a,
+    // libssl.a). CMake's FindOpenSSL reads `OPENSSL_USE_STATIC_LIBS` as a
+    // CMake variable — NOT as an env var. Without passing it via -D,
+    // FindOpenSSL searches for shared libraries (.so), doesn't find them,
+    // and fails with:
+    //
+    //   Could NOT find OpenSSL ... (missing: OPENSSL_CRYPTO_LIBRARY)
+    //
+    // The standard way to pass extra CMake variables from a build script
+    // is the CMAKE_ARGS env var. We inject:
+    //   -DOPENSSL_USE_STATIC_LIBS=TRUE
+    //   -DOPENSSL_ROOT_DIR=<root>
+    //   -DOPENSSL_INCLUDE_DIR=<include>
+    //   -DOPENSSL_CRYPTO_LIBRARY=<root>/lib/libcrypto.a
+    //   -DOPENSSL_SSL_LIBRARY=<root>/lib/libssl.a
+    // ────────────────────────────────────────────────────────────────────
     if let Some(root) = &openssl_paths.root {
         command.env("OPENSSL_ROOT_DIR", root);
+
+        let crypto_a = find_openssl_lib(root, "crypto");
+        let ssl_a = find_openssl_lib(root, "ssl");
+
+        let mut cmake_flags: Vec<String> = vec![
+            "-DOPENSSL_USE_STATIC_LIBS=TRUE".to_string(),
+            format!("-DOPENSSL_ROOT_DIR={}", root.display()),
+        ];
+        if let Some(inc) = openssl_paths.include.as_ref() {
+            cmake_flags.push(format!("-DOPENSSL_INCLUDE_DIR={}", inc.display()));
+        }
+        if let Some(p) = &crypto_a {
+            cmake_flags.push(format!("-DOPENSSL_CRYPTO_LIBRARY={}", p.display()));
+        }
+        if let Some(p) = &ssl_a {
+            cmake_flags.push(format!("-DOPENSSL_SSL_LIBRARY={}", p.display()));
+        }
+
+        // Belt-and-braces: also set env vars for anything that reads them.
+        command.env("OPENSSL_USE_STATIC_LIBS", "TRUE");
+        command.env("OPENSSL_STATIC", "1");
+        if let Some(p) = &crypto_a {
+            command.env("OPENSSL_CRYPTO_LIBRARY", p);
+        }
+        if let Some(p) = &ssl_a {
+            command.env("OPENSSL_SSL_LIBRARY", p);
+        }
+
+        // Inject the flags via CMAKE_ARGS (the standard mechanism for
+        // passing extra -D options to a cmake invocation from a script).
+        let existing = env::var("CMAKE_ARGS").unwrap_or_default();
+        let new_flags = cmake_flags.join(" ");
+        let combined = if existing.is_empty() {
+            new_flags.clone()
+        } else {
+            format!("{} {}", existing, new_flags)
+        };
+        command.env("CMAKE_ARGS", &combined);
+
+        // Print diagnostics so the CI log shows what we passed.
+        eprintln!("cargo:warning=picoquic CMAKE_ARGS: {}", combined);
+        if crypto_a.is_none() {
+            eprintln!(
+                "cargo:warning=libcrypto.a not found under {}",
+                root.display()
+            );
+        }
+        if ssl_a.is_none() {
+            eprintln!(
+                "cargo:warning=libssl.a not found under {}",
+                root.display()
+            );
+        }
     }
+
+    // Keep the existing static-OpenSSL feature logic for the non-vendored
+    // case (system OpenSSL).
     let prefer_static_openssl = cfg!(feature = "openssl-static");
     let openssl_no_vendor = env::var_os("OPENSSL_NO_VENDOR").is_some();
     let explicit_static = env::var_os("OPENSSL_USE_STATIC_LIBS").is_some();
@@ -56,6 +133,7 @@ pub(crate) fn build_picoquic(
     if let Some(include) = &openssl_paths.include {
         command.env("OPENSSL_INCLUDE_DIR", include);
     }
+
     let status = command.status()?;
     if !status.success() {
         return Err(
@@ -63,6 +141,17 @@ pub(crate) fn build_picoquic(
         );
     }
     Ok(())
+}
+
+/// Find `lib<name>.a` under the OpenSSL install root. Tries the common
+/// layouts: `lib/lib<name>.a`, `lib64/lib<name>.a`, `<root>/lib<name>.a`.
+fn find_openssl_lib(root: &Path, name: &str) -> Option<PathBuf> {
+    let candidates = [
+        root.join("lib").join(format!("lib{}.a", name)),
+        root.join("lib64").join(format!("lib{}.a", name)),
+        root.join(format!("lib{}.a", name)),
+    ];
+    candidates.into_iter().find(|p| p.exists())
 }
 
 pub(crate) fn locate_picoquic_include_dir() -> Option<PathBuf> {
