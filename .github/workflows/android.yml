@@ -1,0 +1,248 @@
+name: Android libs
+
+# Cross-compiles slipstream-client and slipstream-server for Android and
+# packages them as jniLibs/<abi>/lib*.so, ready to drop into an Android
+# Studio project's app/src/main/jniLibs/ directory. Android's APK installer
+# auto-extracts files matching lib*.so under jniLibs/<abi>/ to the app's
+# native library directory and marks them executable, which is the standard
+# trick for shipping an arbitrary native CLI binary inside an APK (rename it
+# to libslipstream-client.so; it's still a plain ELF executable, not an
+# actual shared library, and your app runs it via `exec` from
+# applicationInfo.nativeLibraryDir rather than dlopen-ing it).
+#
+# This workflow is additive: it does not touch ci.yml or release.yml, and it
+# reuses only the Android cross-compile support that scripts/build_picoquic.sh
+# already has built in (ANDROID_NDK_HOME / ANDROID_ABI / ANDROID_PLATFORM
+# detection via the TARGET env var containing "android") — no changes to the
+# existing build scripts were needed.
+#
+# UNVERIFIED: this has not actually been run. The existing CI/release jobs
+# build picoquic against system OpenSSL (apt's libssl-dev on Linux), which
+# has no Android equivalent, so this workflow instead enables the
+# `openssl-vendored` Cargo feature (openssl-sys cross-compiling OpenSSL from
+# source via the NDK toolchain) — a code path that exists in Cargo.toml but,
+# as far as this repo's own CI shows, isn't exercised by any existing job.
+# Treat the first run of this workflow as the real test of that path, not
+# this comment.
+
+on:
+  workflow_dispatch:
+    inputs:
+      min-api:
+        description: Minimum Android API level (ANDROID_PLATFORM) to target.
+        required: false
+        default: "24"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "vendor/picoquic"
+      - "scripts/build_picoquic.sh"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: r27c
+
+jobs:
+  build-android-libs:
+    name: Build Android lib (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # arm64-v8a covers essentially all real Android phones/tablets from
+          # the last several years, including yours.
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            ndk_clang_triple: aarch64-linux-android
+          # armeabi-v7a is for older 32-bit ARM devices. x86_64 (emulator)
+          # was left out to keep this focused; re-add it later if you ever
+          # need to test in the Android Studio emulator.
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            # NDK's clang wrapper for this one is "armv7a", not "armv7" (an
+            # NDK naming quirk, independent of the Rust target triple).
+            ndk_clang_triple: armv7a-linux-androideabi
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Verify Picoquic submodule
+        shell: bash
+        run: |
+          if [[ ! -f vendor/picoquic/picoquic/picoquic_internal.h ]]; then
+            echo "Picoquic submodule is missing or not initialized." >&2
+            echo "Ensure vendor/picoquic is committed as a Git submodule and checkout uses submodules: recursive." >&2
+            git submodule status --recursive || true
+            exit 1
+          fi
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils cmake pkg-config python3
+
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Configure Android cross-compile environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="${{ inputs.min-api || '24' }}"
+          ndk_root="${{ steps.setup-ndk.outputs.ndk-path }}"
+          toolchain_bin="${ndk_root}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang"
+          clangxx="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang++"
+          ar="${toolchain_bin}/llvm-ar"
+
+          if [[ ! -x "${clang}" ]]; then
+            echo "Expected NDK clang not found at ${clang}" >&2
+            ls "${toolchain_bin}" >&2 || true
+            exit 1
+          fi
+
+          # Consumed directly by scripts/build_picoquic.sh (via build.rs),
+          # which already auto-detects Android targets from TARGET and reads
+          # exactly these three variables -- see crates/slipstream-ffi/build/picoquic.rs
+          # and scripts/build_picoquic.sh.
+          echo "ANDROID_NDK_HOME=${ndk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
+
+          # Consumed by the `cc`/`cmake` crates (anything else in the build
+          # that shells out to a C/C++ compiler) and by openssl-sys's
+          # vendored build (openssl-src), which cross-compiles using
+          # whatever CC it finds for the target.
+          rust_target_env="$(echo "${{ matrix.rust_target }}" | tr '-' '_')"
+          echo "CC_${rust_target_env}=${clang}" >> "$GITHUB_ENV"
+          echo "CXX_${rust_target_env}=${clangxx}" >> "$GITHUB_ENV"
+          echo "AR_${rust_target_env}=${ar}" >> "$GITHUB_ENV"
+
+          # The patched slipstream-ffi build helper reads these exact names
+          # for its hand-written Android C compilation and static archive step.
+          # Without them it can fall back to the host compiler/ar.
+          echo "RUST_ANDROID_GRADLE_CC=${clang}" >> "$GITHUB_ENV"
+          echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
+
+          # Consumed by Cargo itself for the final link of the Rust binary.
+          target_screaming="$(echo "${{ matrix.rust_target }}" | tr '[:lower:]-' '[:upper:]_')"
+          echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
+
+      - name: Build slipstream-client (Android)
+        shell: bash
+        run: |
+          cargo build -p slipstream-client --release \
+            --target ${{ matrix.rust_target }} \
+            --features slipstream-ffi/openssl-vendored
+
+      - name: Build slipstream-server (Android)
+        shell: bash
+        run: |
+          cargo build -p slipstream-server --release \
+            --target ${{ matrix.rust_target }} \
+            --features slipstream-ffi/openssl-vendored
+
+      - name: Package as jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="jniLibs/${{ matrix.abi }}"
+          mkdir -p "${out_dir}"
+          bin_dir="target/${{ matrix.rust_target }}/release"
+          # Renamed to lib*.so so the Android installer auto-extracts these
+          # from the APK to applicationInfo.nativeLibraryDir and marks them
+          # executable. They are still plain ELF executables, not real
+          # shared libraries -- your app should `exec` them, not dlopen them.
+          cp "${bin_dir}/slipstream-client" "${out_dir}/libslipstream-client.so"
+          cp "${bin_dir}/slipstream-server" "${out_dir}/libslipstream-server.so"
+          chmod 755 "${out_dir}"/*.so
+
+      - name: Verify packaged Android executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.abi }}" in
+            arm64-v8a) expected_machine="AArch64" ;;
+            armeabi-v7a) expected_machine="ARM" ;;
+            *)
+              echo "Unexpected Android ABI: ${{ matrix.abi }}" >&2
+              exit 1
+              ;;
+          esac
+
+          for binary in \
+            "jniLibs/${{ matrix.abi }}/libslipstream-client.so" \
+            "jniLibs/${{ matrix.abi }}/libslipstream-server.so"; do
+            if [[ ! -x "${binary}" ]]; then
+              echo "Missing or non-executable binary: ${binary}" >&2
+              exit 1
+            fi
+
+            header="$(readelf -h "${binary}")" || {
+              echo "Not a readable ELF executable: ${binary}" >&2
+              exit 1
+            }
+            machine="$(printf '%s\n' "${header}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
+            if [[ "${machine}" != "${expected_machine}" ]]; then
+              echo "Wrong ELF architecture for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'." >&2
+              exit 1
+            fi
+            echo "Verified ${binary}: ${machine}"
+          done
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: jniLibs-${{ matrix.abi }}
+          path: jniLibs/${{ matrix.abi }}
+          if-no-files-found: error
+
+  package:
+    name: Package combined jniLibs
+    needs: build-android-libs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download all ABI artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: jniLibs-*
+          path: jniLibs-download
+
+      - name: Assemble jniLibs/<abi>/ layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p jniLibs
+          for abi_dir in jniLibs-download/jniLibs-*; do
+            abi="$(basename "${abi_dir}" | sed 's/^jniLibs-//')"
+            mkdir -p "jniLibs/${abi}"
+            cp "${abi_dir}"/*.so "jniLibs/${abi}/"
+          done
+          find jniLibs -type f | sort
+
+      - name: Upload combined jniLibs
+        uses: actions/upload-artifact@v7
+        with:
+          name: slipstream-jniLibs
+          path: jniLibs
+          if-no-files-found: error
