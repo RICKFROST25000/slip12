@@ -1,35 +1,300 @@
+name: Android libs
+
+on:
+  workflow_dispatch:
+    inputs:
+      min-api:
+        description: Minimum Android API level (ANDROID_PLATFORM) to target.
+        required: false
+        default: "24"
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: r27c
+  PICOQUIC_REPO: EndPositive/slipstream-picoquic
+  PICOQUIC_REF: main
+
+jobs:
+  build-android-libs:
+    name: Build Android lib (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            ndk_clang_triple: aarch64-linux-android
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            ndk_clang_triple: armv7a-linux-androideabi
+    steps:
+      # v6.0.3 includes "Fix checkout init for SHA-256 repositories".
+      # v4 / v6-init run `git init` as SHA-1 then `git fetch`, which fails
+      # on this SHA-256 repository with:
+      #   fatal: mismatched algorithms: client sha1; server sha256
+      - name: Check out repository
+        uses: actions/checkout@v6.0.3
+        with:
+          fetch-depth: 0
+
+      # No Git on the developer's machine and no .gitmodules in the fork.
+      # Download the picoquic source archive directly from GitHub and unpack
+      # it into vendor/picoquic/. This produces the exact same tree a
+      # submodule checkout would have produced, so the Rust build script
+      # (crates/slipstream-ffi/build/picoquic.rs) finds
+      # vendor/picoquic/picoquic/picoquic_internal.h without any change.
       - name: Download picoquic source (no git needed)
         shell: bash
         run: |
           set -euo pipefail
-          echo "Downloading EndPositive/slipstream-picoquic..."
-          # 下载 main 分支的 zip 归档
-          curl -L -o /tmp/picoquic.zip https://github.com/EndPositive/slipstream-picoquic/archive/refs/heads/main.zip
-          
-          # 解压到临时目录，然后移动到目标位置
+          echo "Downloading ${PICOQUIC_REPO} @ ${PICOQUIC_REF} ..."
+          curl -fL -o /tmp/picoquic.zip \
+            "https://github.com/${PICOQUIC_REPO}/archive/refs/heads/${PICOQUIC_REF}.zip"
+
           rm -rf /tmp/picoquic-extract
           mkdir -p /tmp/picoquic-extract
           unzip -q /tmp/picoquic.zip -d /tmp/picoquic-extract
-          
-          # GitHub 归档解压后通常带有一个 top-level 目录，将其内容移入 vendor/picoquic
+
+          # GitHub archives have a single top-level directory
+          # (e.g. slipstream-picoquic-main/). Move its contents into
+          # vendor/picoquic/ so the layout matches a submodule.
           rm -rf vendor/picoquic
           mkdir -p vendor/picoquic
-          # 查找解压出来的顶层目录并移动内容
           extracted_dir=$(find /tmp/picoquic-extract -mindepth 1 -maxdepth 1 -type d | head -1)
-          if [[ -n "$extracted_dir" && -d "$extracted_dir" ]]; then
-            mv "$extracted_dir"/* vendor/picoquic/
+          if [[ -n "${extracted_dir}" && -d "${extracted_dir}" ]]; then
+            mv "${extracted_dir}"/* vendor/picoquic/
+            # Hidden files (if any) — move separately
+            shopt -s dotglob
+            mv "${extracted_dir}"/.* vendor/picoquic/ 2>/dev/null || true
+            shopt -u dotglob
           else
             echo "::error::Failed to locate extracted picoquic directory"
+            ls -la /tmp/picoquic-extract || true
             exit 1
           fi
-          
-          # 清理临时文件
+
           rm -rf /tmp/picoquic.zip /tmp/picoquic-extract
-          
-          # 验证关键头文件是否存在
+
+          echo "── vendor/picoquic contents ──"
+          ls -la vendor/picoquic | head -20
           test -f vendor/picoquic/picoquic/picoquic_internal.h || {
             echo "::error::picoquic_internal.h not found after extraction"
             find vendor/picoquic -maxdepth 3 -type d | head -20
             exit 1
           }
           echo "picoquic source downloaded and verified."
+
+      # Belt-and-braces: restore exec bit on scripts. The fork was created
+      # by upload/import so file modes were not preserved; slipstream-ffi's
+      # build script runs scripts/build_picoquic.sh via Command::new() and
+      # would otherwise hit EACCES (errno 13 → "Permission denied").
+      - name: Ensure build scripts are executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh 2>/dev/null || true
+          test -x scripts/build_picoquic.sh || {
+            echo "::error::scripts/build_picoquic.sh not executable"
+            ls -la scripts/ || true
+            exit 1
+          }
+          echo "scripts/build_picoquic.sh is executable"
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils cmake ninja-build pkg-config python3 git curl unzip
+
+      - name: Set up Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Configure Android cross-compile environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="${{ inputs.min-api || '24' }}"
+          ndk_root="${{ steps.setup-ndk.outputs.ndk-path }}"
+          toolchain_bin="${ndk_root}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          clang="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang"
+          clangxx="${toolchain_bin}/${{ matrix.ndk_clang_triple }}${api}-clang++"
+          ar="${toolchain_bin}/llvm-ar"
+          ranlib="${toolchain_bin}/llvm-ranlib"
+
+          if [[ ! -x "${clang}" ]]; then
+            echo "Expected NDK clang not found at ${clang}" >&2
+            ls "${toolchain_bin}" >&2 || true
+            exit 1
+          fi
+          if [[ ! -x "${ranlib}" ]]; then
+            echo "Expected NDK llvm-ranlib not found at ${ranlib}" >&2
+            ls "${toolchain_bin}" >&2 || true
+            exit 1
+          fi
+
+          rust_target="${{ matrix.rust_target }}"
+          rust_target_u="$(echo "${rust_target}" | tr '-' '_')"
+
+          # Consumed directly by scripts/build_picoquic.sh
+          echo "ANDROID_NDK_HOME=${ndk_root}" >> "$GITHUB_ENV"
+          echo "ANDROID_ABI=${{ matrix.abi }}" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-${api}" >> "$GITHUB_ENV"
+
+          # Target-specific env vars for the cc crate and openssl-src
+          echo "CC_${rust_target}=${clang}"        >> "$GITHUB_ENV"
+          echo "CXX_${rust_target}=${clangxx}"      >> "$GITHUB_ENV"
+          echo "AR_${rust_target}=${ar}"            >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target}=${ranlib}"    >> "$GITHUB_ENV"
+
+          echo "CC_${rust_target_u}=${clang}"       >> "$GITHUB_ENV"
+          echo "CXX_${rust_target_u}=${clangxx}"    >> "$GITHUB_ENV"
+          echo "AR_${rust_target_u}=${ar}"          >> "$GITHUB_ENV"
+          echo "RANLIB_${rust_target_u}=${ranlib}"  >> "$GITHUB_ENV"
+
+          # Global fallbacks — OpenSSL's Configure derives RANLIB from the
+          # cross-compile prefix (aarch64-linux-android-ranlib or
+          # arm-linux-androideabi-ranlib). NDK r23+ removed those binaries.
+          # Setting AR/RANLIB globally overrides the derivation and fixes:
+          #   /bin/sh: 1: aarch64-linux-android-ranlib: not found
+          echo "AR=${ar}"         >> "$GITHUB_ENV"
+          echo "RANLIB=${ranlib}" >> "$GITHUB_ENV"
+
+          # NDK toolchain on PATH so bare `llvm-ranlib` lookups resolve
+          echo "${toolchain_bin}" >> "$GITHUB_PATH"
+
+          # Read by slipstream-ffi's patched build helper
+          echo "RUST_ANDROID_GRADLE_CC=${clang}" >> "$GITHUB_ENV"
+          echo "RUST_ANDROID_GRADLE_AR=${ar}" >> "$GITHUB_ENV"
+
+          # Cargo linker for the final Rust link step
+          target_screaming="$(echo "${rust_target}" | tr '[:lower:]-' '[:upper:]_')"
+          echo "CARGO_TARGET_${target_screaming}_LINKER=${clang}" >> "$GITHUB_ENV"
+
+          # Legacy GNU-style symlinks for OpenSSL's Configure
+          ln -sf "${ranlib}" "${toolchain_bin}/arm-linux-androideabi-ranlib"
+          ln -sf "${ranlib}" "${toolchain_bin}/aarch64-linux-android-ranlib"
+          ln -sf "${ar}"     "${toolchain_bin}/arm-linux-androideabi-ar"
+          ln -sf "${ar}"     "${toolchain_bin}/aarch64-linux-android-ar"
+
+      - name: Build slipstream-client (Android)
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          cargo build -p slipstream-client --release \
+            --target ${{ matrix.rust_target }} \
+            --features slipstream-ffi/openssl-vendored
+
+      - name: Build slipstream-server (Android)
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          cargo build -p slipstream-server --release \
+            --target ${{ matrix.rust_target }} \
+            --features slipstream-ffi/openssl-vendored
+
+      # Print CMake error logs on failure so any remaining problem inside
+      # scripts/build_picoquic.sh is visible in the Actions log.
+      - name: Dump picoquic build logs (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          echo "── .picoquic-build contents ──"
+          find .picoquic-build -maxdepth 3 -type f \( -name '*.log' -o -name 'CMakeError.log' \) 2>/dev/null | head -20
+          for f in $(find .picoquic-build -name 'CMakeError.log' -o -name 'CMakeOutput.log' 2>/dev/null | head -5); do
+            echo "── $f ──"
+            tail -200 "$f"
+          done
+
+      - name: Package as jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="jniLibs/${{ matrix.abi }}"
+          mkdir -p "${out_dir}"
+          bin_dir="target/${{ matrix.rust_target }}/release"
+          cp "${bin_dir}/slipstream-client" "${out_dir}/libslipstream-client.so"
+          cp "${bin_dir}/slipstream-server" "${out_dir}/libslipstream-server.so"
+          chmod 755 "${out_dir}"/*.so
+
+      - name: Verify packaged Android executables
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.abi }}" in
+            arm64-v8a) expected_machine="AArch64" ;;
+            armeabi-v7a) expected_machine="ARM" ;;
+            *) echo "Unexpected Android ABI: ${{ matrix.abi }}"; exit 1 ;;
+          esac
+          for binary in \
+            "jniLibs/${{ matrix.abi }}/libslipstream-client.so" \
+            "jniLibs/${{ matrix.abi }}/libslipstream-server.so"; do
+            [[ -x "${binary}" ]] || { echo "Missing or non-executable: ${binary}"; exit 1; }
+            machine="$(readelf -h "${binary}" | awk -F: '/Machine:/ { sub(/^[[:space:]]+/, "", $2); print $2 }')"
+            [[ "${machine}" == "${expected_machine}" ]] || {
+              echo "Wrong ELF arch for ${{ matrix.abi }}: ${binary} reports '${machine}', expected '${expected_machine}'"
+              exit 1
+            }
+            echo "Verified ${binary}: ${machine}"
+          done
+
+      - name: Upload jniLibs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jniLibs-${{ matrix.abi }}
+          path: jniLibs/${{ matrix.abi }}
+          if-no-files-found: error
+
+  package:
+    name: Package combined jniLibs
+    needs: build-android-libs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download all ABI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: jniLibs-*
+          path: jniLibs-download
+
+      - name: Assemble jniLibs/<abi>/ layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p jniLibs
+          for abi_dir in jniLibs-download/jniLibs-*; do
+            abi="$(basename "${abi_dir}" | sed 's/^jniLibs-//')"
+            mkdir -p "jniLibs/${abi}"
+            cp "${abi_dir}"/*.so "jniLibs/${abi}/"
+          done
+          find jniLibs -type f | sort
+
+      - name: Upload combined jniLibs
+        uses: actions/upload-artifact@v4
+        with:
+          name: slipstream-jniLibs
+          path: jniLibs
+          if-no-files-found: error
