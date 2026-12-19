@@ -47,32 +47,73 @@ pub(crate) fn build_picoquic(
     }
 
     // ────────────────────────────────────────────────────────────────────
-    // OpenSSL handling
+    // OpenSSL + picotls build flags
     //
-    // `openssl-vendored` builds static libraries only (libcrypto.a,
-    // libssl.a). CMake's FindOpenSSL reads `OPENSSL_USE_STATIC_LIBS` as a
-    // CMake variable — NOT as an env var. Without passing it via -D,
-    // FindOpenSSL searches for shared libraries (.so), doesn't find them,
-    // and fails with:
+    // (1) openssl-vendored builds static libraries only (libcrypto.a,
+    //     libssl.a). CMake's FindOpenSSL reads OPENSSL_USE_STATIC_LIBS as a
+    //     CMake variable, NOT an env var — so we pass it via -D in
+    //     CMAKE_ARGS, plus the explicit .a paths.
     //
-    //   Could NOT find OpenSSL ... (missing: OPENSSL_CRYPTO_LIBRARY)
-    //
-    // The standard way to pass extra CMake variables from a build script
-    // is the CMAKE_ARGS env var. We inject:
-    //   -DOPENSSL_USE_STATIC_LIBS=TRUE
-    //   -DOPENSSL_ROOT_DIR=<root>
-    //   -DOPENSSL_INCLUDE_DIR=<include>
-    //   -DOPENSSL_CRYPTO_LIBRARY=<root>/lib/libcrypto.a
-    //   -DOPENSSL_SSL_LIBRARY=<root>/lib/libssl.a
+    // (2) picotls's test tools (t/cli.c, t/util.h) call
+    //     PEM_read_PrivateKey — an OpenSSL 3 FILE-based API that is hidden
+    //     when OPENSSL_NO_STDIO is defined, and Clang 16+ treats the
+    //     resulting implicit declaration as an error. We:
+    //       - skip building picotls's tests via -DBUILD_TESTING=OFF and
+    //         -DPTLS_BUILD_TESTS=OFF (older picotls revisions check
+    //         neither; for those, see (3)),
+    //       - downgrade the specific compiler errors to warnings via
+    //         -Wno-error=... flags in CFLAGS and CMAKE_C_FLAGS.
+    //     The picotls test CLI is not needed for slipstream-client or
+    //     slipstream-server. The actual libraries (picotls-core,
+    //     picotls-openssl, picotls-minicrypto, picoquic-core) build
+    //     regardless.
     // ────────────────────────────────────────────────────────────────────
     if let Some(root) = &openssl_paths.root {
         command.env("OPENSSL_ROOT_DIR", root);
+        command.env("OPENSSL_USE_STATIC_LIBS", "TRUE");
+        command.env("OPENSSL_STATIC", "1");
 
         let crypto_a = find_openssl_lib(root, "crypto");
         let ssl_a = find_openssl_lib(root, "ssl");
+        if let Some(p) = &crypto_a {
+            command.env("OPENSSL_CRYPTO_LIBRARY", p);
+        }
+        if let Some(p) = &ssl_a {
+            command.env("OPENSSL_SSL_LIBRARY", p);
+        }
+
+        // Compiler-error downgrade for OpenSSL 3 deprecated-API usage in
+        // picotls test files. Clang 16+ treats implicit function
+        // declarations as errors by default; -Wno-error=... downgrades
+        // only these specific diagnostics back to warnings.
+        let cflags_downgrade = concat!(
+            "-Wno-error=implicit-function-declaration ",
+            "-Wno-error=int-conversion ",
+            "-Wno-error=unused-variable ",
+            "-Wno-error=unused-but-set-variable ",
+            "-Wno-error=shift-count-overflow ",
+            "-Wno-error=incompatible-pointer-types ",
+            "-Wno-error=deprecated-declarations"
+        );
+
+        let existing_cflags = env::var("CFLAGS").unwrap_or_default();
+        let combined_cflags = if existing_cflags.is_empty() {
+            cflags_downgrade.to_string()
+        } else {
+            format!("{} {}", existing_cflags, cflags_downgrade)
+        };
+        command.env("CFLAGS", &combined_cflags);
 
         let mut cmake_flags: Vec<String> = vec![
             "-DOPENSSL_USE_STATIC_LIBS=TRUE".to_string(),
+            // Skip picoquic's and picotls's test/demo binaries.
+            "-DBUILD_TESTING=OFF".to_string(),
+            // Newer picotls revisions use PTLS_BUILD_TESTS instead of
+            // BUILD_TESTING to gate test targets.
+            "-DPTLS_BUILD_TESTS=OFF".to_string(),
+            // Fallback for picotls revisions that build tests
+            // unconditionally: downgrade the offending diagnostics.
+            format!("-DCMAKE_C_FLAGS={}", cflags_downgrade),
             format!("-DOPENSSL_ROOT_DIR={}", root.display()),
         ];
         if let Some(inc) = openssl_paths.include.as_ref() {
@@ -85,18 +126,8 @@ pub(crate) fn build_picoquic(
             cmake_flags.push(format!("-DOPENSSL_SSL_LIBRARY={}", p.display()));
         }
 
-        // Belt-and-braces: also set env vars for anything that reads them.
-        command.env("OPENSSL_USE_STATIC_LIBS", "TRUE");
-        command.env("OPENSSL_STATIC", "1");
-        if let Some(p) = &crypto_a {
-            command.env("OPENSSL_CRYPTO_LIBRARY", p);
-        }
-        if let Some(p) = &ssl_a {
-            command.env("OPENSSL_SSL_LIBRARY", p);
-        }
-
-        // Inject the flags via CMAKE_ARGS (the standard mechanism for
-        // passing extra -D options to a cmake invocation from a script).
+        // CMAKE_ARGS is the standard mechanism for passing extra -D options
+        // to a cmake invocation from a build script.
         let existing = env::var("CMAKE_ARGS").unwrap_or_default();
         let new_flags = cmake_flags.join(" ");
         let combined = if existing.is_empty() {
@@ -106,24 +137,19 @@ pub(crate) fn build_picoquic(
         };
         command.env("CMAKE_ARGS", &combined);
 
-        // Print diagnostics so the CI log shows what we passed.
+        // Diagnostics visible in the CI log.
         eprintln!("cargo:warning=picoquic CMAKE_ARGS: {}", combined);
+        eprintln!("cargo:warning=picoquic CFLAGS: {}", combined_cflags);
         if crypto_a.is_none() {
-            eprintln!(
-                "cargo:warning=libcrypto.a not found under {}",
-                root.display()
-            );
+            eprintln!("cargo:warning=libcrypto.a not found under {}", root.display());
         }
         if ssl_a.is_none() {
-            eprintln!(
-                "cargo:warning=libssl.a not found under {}",
-                root.display()
-            );
+            eprintln!("cargo:warning=libssl.a not found under {}", root.display());
         }
     }
 
-    // Keep the existing static-OpenSSL feature logic for the non-vendored
-    // case (system OpenSSL).
+    // Keep the original static-OpenSSL feature logic for the non-vendored
+    // (system OpenSSL) case.
     let prefer_static_openssl = cfg!(feature = "openssl-static");
     let openssl_no_vendor = env::var_os("OPENSSL_NO_VENDOR").is_some();
     let explicit_static = env::var_os("OPENSSL_USE_STATIC_LIBS").is_some();
@@ -143,8 +169,8 @@ pub(crate) fn build_picoquic(
     Ok(())
 }
 
-/// Find `lib<name>.a` under the OpenSSL install root. Tries the common
-/// layouts: `lib/lib<name>.a`, `lib64/lib<name>.a`, `<root>/lib<name>.a`.
+/// Find `lib<name>.a` under an OpenSSL install root. Tries `lib/`,
+/// `lib64/`, and the root itself.
 fn find_openssl_lib(root: &Path, name: &str) -> Option<PathBuf> {
     let candidates = [
         root.join("lib").join(format!("lib{}.a", name)),
